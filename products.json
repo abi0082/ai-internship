@@ -1,0 +1,7 @@
+[
+  {"id": 1, "name": "Wireless Mouse", "category": "Electronics", "price": 799, "in_stock": true},
+  {"id": 2, "name": "Mechanical Keyboard", "category": "Electronics", "price": 2499, "in_stock": true},
+  {"id": 3, "name": "Desk Lamp", "category": "Home", "price": 1299, "in_stock": false},
+  {"id": 4, "name": "USB-C Hub", "category": "Electronics", "price": 1499, "in_stock": true},
+  {"id": 5, "name": "Notebook", "category": "Stationery", "price": 199, "in_stock": true}
+]
