@@ -1,84 +1,41 @@
 import os
+from pathlib import Path
 import requests
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from rag_pipeline import ingest_pdfs, retrieve_context
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-st.set_page_config(page_title="HR Policy Helper", page_icon="📋", layout="centered")
+st.set_page_config(page_title="HR Policy & PDF Assistant", page_icon="📄")
+st.title("📄 HR Policy & PDF Assistant")
 
-SYSTEM_PROMPT = """
-You are the HR Policy Helper assistant.
-Rules:
-1. Only answer questions about workplace HR policies: leave, attendance, WFH, onboarding, code of conduct, dress code, appraisals, and benefits.
-2. If a question is off-topic (coding, movies, general news, math, personal advice, etc.), refuse politely in one short sentence and ask the user to stick to HR policies.
-3. Never invent company-specific numbers or legal rulings; say when HR confirmation is required.
-4. Always reply using this exact format:
-   - Answer: <concise response>
-   - Policy Scope: <relevant policy area or "Out of Scope">
-   - Next Step: <actionable follow-up or "Contact HR">
-""".strip()
-
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-DEFAULT_OLLAMA_URL = "http://localhost:11434/api/chat"
-DEFAULT_OLLAMA_MODEL = "llama3.2"
-
-
-def call_gemini(messages: list[dict], model_name: str) -> str:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is missing in .env.")
-
-    client = genai.Client(api_key=api_key)
-    contents = []
-    for msg in messages:
-        role = "model" if msg["role"] == "assistant" else "user"
-        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
-
-    response = client.models.generate_content(
-        model=model_name,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-        ),
-    )
-    return response.text or "No response returned."
-
-
-def call_ollama(messages: list[dict], model_name: str, base_url: str) -> str:
-    payload = {
-        "model": model_name,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
-        "stream": False,
-        "options": {"temperature": 0.2},
-    }
-    resp = requests.post(base_url, json=payload, timeout=60)
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("message", {}).get("content", "No response returned.")
-
+SYSTEM_ROLE = (
+    "You are a grounded HR Policy & Document Assistant. "
+    "Answer ONLY using the provided PDF context chunks. "
+    "If the answer is not in the context, say 'Not found in the uploaded PDFs.' "
+    "Mention the source filename and page number in your answer."
+)
 
 with st.sidebar:
     st.header("Model Settings")
-    provider = st.radio("Provider", ["Gemini", "Ollama (Local)"])
+    provider = st.radio("Provider", ["Gemini", "Ollama (llama3.2)"])
+    ollama_url = st.text_input("Ollama URL", value="http://localhost:11434")
 
-    if provider == "Gemini":
-        gemini_model = st.text_input("Gemini Model", value=DEFAULT_GEMINI_MODEL)
-    else:
-        ollama_url = st.text_input("Ollama Chat Endpoint", value=DEFAULT_OLLAMA_URL)
-        ollama_model = st.text_input("Ollama Model", value=DEFAULT_OLLAMA_MODEL)
-
-    if st.button("Clear Chat"):
-        st.session_state.messages = []
-        st.rerun()
-
-    st.caption("Off-topic queries are declined automatically by the system prompt.")
-
-st.title("📋 HR Policy Helper")
-st.write("Ask about leave, WFH, attendance, or onboarding. Switch backends from the sidebar.")
+    st.divider()
+    st.header("Upload PDFs (2–5)")
+    uploaded_pdfs = st.file_uploader(
+        "Choose 2 to 5 PDF files",
+        type=["pdf"],
+        accept_multiple_files=True,
+    )
+    if st.button("Index PDFs", use_container_width=True):
+        try:
+            count = ingest_pdfs(uploaded_pdfs or [])
+            st.success(f"Indexed {count} chunks into ChromaDB.")
+        except Exception as exc:
+            st.error(str(exc))
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -86,26 +43,48 @@ if "messages" not in st.session_state:
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg.get("sources"):
+            st.caption("Sources: " + " | ".join(msg["sources"]))
 
-user_input = st.chat_input("Ask an HR policy question...")
-if user_input:
-    st.session_state.messages.append({"role": "user", "content": user_input})
+prompt = st.chat_input("Ask a question about your uploaded PDFs...")
+if prompt:
+    st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.markdown(user_input)
+        st.markdown(prompt)
+
+    matches = retrieve_context(prompt, n_results=4)
+    context_block = "\n\n".join(m["text"] for m in matches) if matches else "No indexed PDF chunks found."
+    sources = sorted({f"{m['source']} (Page {m['page']})" for m in matches})
+
+    full_prompt = f"{SYSTEM_ROLE}\n\nContext:\n{context_block}\n\nQuestion: {prompt}"
+
+    try:
+        if provider == "Gemini":
+            api_key = os.getenv("GEMINI_API_KEY")
+            if not api_key:
+                raise RuntimeError("GEMINI_API_KEY not found in .env.")
+            client = genai.Client(api_key=api_key)
+            resp = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=full_prompt,
+            )
+            answer = resp.text or "No response returned."
+        else:
+            resp = requests.post(
+                f"{ollama_url.rstrip('/')}/api/generate",
+                json={"model": "llama3.2", "prompt": full_prompt, "stream": False},
+                timeout=120,
+            )
+            resp.raise_for_status()
+            answer = resp.json().get("response", "No response returned.")
+    except Exception as exc:
+        answer = f"Error: {exc}"
 
     with st.chat_message("assistant"):
-        with st.spinner(f"Thinking with {provider}..."):
-            try:
-                if provider == "Gemini":
-                    reply = call_gemini(st.session_state.messages, gemini_model)
-                else:
-                    reply = call_ollama(st.session_state.messages, ollama_model, ollama_url)
-            except Exception as exc:
-                reply = (
-                    f"- Answer: Unable to complete the request ({exc}).\n"
-                    "- Policy Scope: System Error\n"
-                    "- Next Step: Verify API key or ensure `ollama serve` is running."
-                )
-        st.markdown(reply)
+        st.markdown(answer)
+        if sources:
+            st.caption("Sources: " + " | ".join(sources))
 
-    st.session_state.messages.append({"role": "assistant", "content": reply})
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "sources": sources}
+    )

@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 .venv/
+hr-policy-chatbot/chroma_pdf_db/
